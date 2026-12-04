@@ -180,14 +180,32 @@ class MalformedToolCall(RuntimeError):
         self.tries: tuple[str, ...] = ()
 
 
-def _malformed(status: int | str, text: str) -> MalformedToolCall:
-    """A broken tool call's error, from where its message begins: LiteLLM's wrapping before
-    it says nothing the record needs."""
+def _message(error: Any) -> str:
+    """An error's message, out of its JSON where it's in one: `{"error": {"message": ...}}`,
+    the error object itself, or its text as it came."""
+    parsed = error
+    if isinstance(error, str):
+        try:
+            parsed = json.loads(error)
+        except json.JSONDecodeError:
+            return error
+    if isinstance(parsed, dict):
+        inner = parsed.get("error", parsed)
+        if isinstance(inner, dict) and isinstance(inner.get("message"), str):
+            return str(inner["message"])
+    return error if isinstance(error, str) else json.dumps(error)
+
+
+def _malformed(status: int | str, error: Any) -> MalformedToolCall:
+    """A broken tool call's error, from where its message begins to where it ends:
+    LiteLLM's wrapping around it says nothing the record needs."""
+    text = _message(error)
     found = [text.find(said) for said in MALFORMED_SAID if said in text]
     if not found:  # named by its type alone: the whole error
-        return MalformedToolCall(f"{status}: {text[:300]}")
+        whole = error if isinstance(error, str) else json.dumps(error)
+        return MalformedToolCall(f"{status}: {whole[:300]}")
     said = text[min(found) :]
-    for end in ('"', "\n", "\\n", " Received Model Group"):
+    for end in ("\n", " Received Model Group"):
         said = said.split(end, 1)[0]
     return MalformedToolCall(f"{status}: {said[:300]}")
 
@@ -201,14 +219,29 @@ def _server_error(response: httpx.Response) -> ServiceUnavailableError | Malform
     return kind(f"{response.status_code}: {response.text[:300]}")
 
 
-def _stream_error(error: Any) -> ServiceUnavailableError | MalformedToolCall:
-    """An error the server sent inside a stream, in place of the rest of the answer: a broken
-    tool call's, as the model's bad reply; any other, as a 5xx is read, a server that's down."""
+def _stream_error(error: Any, request: httpx.Request) -> Exception:
+    """An error the server sent inside a stream, in place of the rest of the answer, read as
+    its code would be as a status: a broken tool call's, as the model's bad reply; one with
+    no code or a 5xx, as a server that's down; a 4xx, such as a context too long or a rate
+    limit, as `raise_for_status` raises it, the call's own failure, not down. A code that
+    isn't a number, such as `context_length_exceeded`, names the request's fault: a 400."""
     text = json.dumps(error) if isinstance(error, dict | list) else str(error)
-    code = (error.get("code") or 500) if isinstance(error, dict) else 500
     if malformed_tool_call(text):
-        return _malformed(code, text)
-    return ServiceUnavailableError(f"{code} in the stream: {text[:300]}")
+        return _malformed((error.get("code") if isinstance(error, dict) else None) or 500, error)
+    code = error.get("code") if isinstance(error, dict) else None
+    if code in (None, ""):
+        status = 500
+    else:
+        try:
+            status = int(code)
+        except (TypeError, ValueError):
+            status = 400
+    if status >= 500:
+        return ServiceUnavailableError(f"{status} in the stream: {text[:300]}")
+    said = f"{status} in the stream: {text[:300]}"
+    return httpx.HTTPStatusError(
+        said, request=request, response=httpx.Response(status, request=request, text=text)
+    )
 
 
 def role_spec(key: str, step: str | None = None) -> dict[str, Any]:
@@ -473,7 +506,7 @@ def stream(
                         raise _malformed(500, data) from None
                     raise
                 if isinstance(chunk, dict) and chunk.get("error"):
-                    raise _stream_error(chunk["error"])
+                    raise _stream_error(chunk["error"], response.request)
                 response_id = chunk.get("id") or response_id
                 usage = chunk.get("usage") or usage
                 for choice in chunk.get("choices") or []:
@@ -710,7 +743,20 @@ def _use_tools(
         )
         told.pop("given_rules", None)
         started = time.monotonic()
-        data = _sent(send, body, detail)
+        try:
+            data = _sent(send, body, detail)
+        except Exception as exc:
+            # As every call's failure is: a broken tool call past its retries keeps its
+            # `malformed` list here (crew#1057).
+            record(
+                EventKind.LLM_CALL_FAILED,
+                spec["role"],
+                role=spec["role"],
+                error=f"{type(exc).__name__}: {exc}"[:400],
+                duration_s=round(time.monotonic() - started, 3),
+                **detail,
+            )
+            raise
         message = ((data.get("choices") or [{}])[0]).get("message") or {}
         calls_made = message.get("tool_calls") or []
         detail.update(

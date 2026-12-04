@@ -719,12 +719,63 @@ def test_a_stream_that_breaks_after_naming_a_broken_tool_call_is_one(line):
     assert not backend_down(raised.value)
 
 
-def test_any_other_error_in_the_stream_means_down():
-    error = {"message": "CUDA out of memory", "type": "internal_error", "code": 500}
-    answer = stream_of(chunk('{"approved": '), f"data: {json.dumps({'error': error})}\n\n")
+def error_chunk(**error):
+    return stream_of(chunk('{"approved": '), f"data: {json.dumps({'error': error})}\n\n")
+
+
+@pytest.mark.parametrize("code", [500, "503", None], ids=["500", "503", "no-code"])
+def test_another_error_in_the_stream_with_a_5xx_or_no_code_means_down(code):
+    error = {"message": "CUDA out of memory", "type": "internal_error"}
+    answer = error_chunk(**error, **({} if code is None else {"code": code}))
     with pytest.raises(calls.ServiceUnavailableError) as raised:
         calls.stream({"model": "m"}, transport=transport(answer))
     assert backend_down(raised.value) and "CUDA out of memory" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [(400, 400), ("429", 429), ("context_length_exceeded", 400)],
+    ids=["400", "429", "named"],
+)
+def test_an_error_in_the_stream_with_a_4xx_is_the_calls_own_not_down(code, status):
+    """As a 4xx status is: a down backend would stop the tick, and every one after it."""
+    from crew_org.llm import reraise_if_down
+    from crew_org.tools.remote_errors import transient_remote
+
+    answer = error_chunk(message="too long or too many", type="invalid_request_error", code=code)
+    with pytest.raises(httpx.HTTPStatusError) as raised:
+        calls.stream({"model": "m"}, transport=transport(answer))
+    assert raised.value.response.status_code == status
+    assert not backend_down(raised.value) and transient_remote(raised.value) is None
+    reraise_if_down(raised.value)  # raises nothing
+
+
+def test_a_stream_that_drops_naming_nothing_still_means_down():
+    """Nothing says why it broke, so it reads as a lost connection does (`_lost`)."""
+    broke = httpx.RemoteProtocolError("peer closed connection without sending complete body")
+    answer = stream_of(chunk('{"approved": '), then=broke)
+    with pytest.raises(calls.ServiceUnavailableError) as raised:
+        calls.stream({"model": "m"}, transport=transport(answer))
+    assert not isinstance(raised.value, calls.MalformedToolCall) and backend_down(raised.value)
+
+
+def test_an_outage_after_a_broken_tool_call_still_ends_down(seen, paused):
+    fake = transport(httpx.Response(500, text=MALFORMED), httpx.Response(503, text="no backend"))
+    with pytest.raises(calls.ServiceUnavailableError) as raised:
+        conversing(fake)
+    assert backend_down(raised.value) and len(fake.sent) == 2
+    failed = llm_events(seen)[-1]
+    assert failed.kind is EventKind.LLM_CALL_FAILED
+    assert failed.detail["malformed"] == [
+        "500: Malformed Qwen4 tool call: text outside a parameter."
+    ]
+
+
+def test_a_reason_with_a_quoted_name_is_kept_to_its_end():
+    said = 'Malformed Qwen4 tool call: text outside parameter "path" of function "view"'
+    with pytest.raises(calls.MalformedToolCall) as raised:
+        calls.post({"model": "m"}, transport=transport(httpx.Response(500, text=litellm_500(said))))
+    assert str(raised.value) == f"500: {said}."
 
 
 def test_an_answer_that_mentions_a_broken_tool_call_is_only_an_answer():
@@ -760,6 +811,18 @@ def test_a_tool_round_or_an_answer_is_asked_again_too(seen, paused):
     assert first_round[-1].detail["malformed"] == ["500: Malformed Qwen4 tool call: x"]
     answer = [e for e in llm_events(seen) if e.detail.get("try") == 1]
     assert answer[-1].detail["malformed"] == ["500: Incomplete Qwen4 tool call"]
+
+
+def test_a_tool_round_broken_past_its_retries_is_recorded_as_failed(seen, paused):
+    tries = calls.MALFORMED_RETRIES + 1
+    proxy = Proxy(
+        *(calls.MalformedToolCall("500: Malformed Qwen4 tool call: x") for _ in range(tries))
+    )
+    with pytest.raises(calls.MalformedToolCall):
+        ask(proxy, tools=[reader()])
+    failed = llm_events(seen)[-1]
+    assert (failed.kind, failed.detail["round"]) == (EventKind.LLM_CALL_FAILED, 1)
+    assert failed.detail["malformed"] == ["500: Malformed Qwen4 tool call: x"] * tries
 
 
 def test_after_the_last_retry_it_is_the_calls_own_failure_never_model_unavailable(seen, paused):
