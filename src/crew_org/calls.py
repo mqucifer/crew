@@ -42,6 +42,7 @@ from crew_org.events import EventKind, record
 from crew_org.llm import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_TIMEOUT,
+    INCOMPLETE_TOOL_CALL,
     MALFORMED_SAID,
     api_key,
     base_url,
@@ -172,12 +173,20 @@ class MalformedToolCall(RuntimeError):
 
     A bad reply, not a server that's down (crew#1057): LiteLLM passes it on as a 500, or
     as an error inside a stream. `_sent` asks again, `MALFORMED_RETRIES` times; the last
-    stands as the call's own failure, and `tries` holds each one's error.
+    stands as the call's own failure, and `tries` holds each one's error. `incomplete`
+    says the reply ended inside the call, not that the call was written wrong: the note
+    the next try carries says which (crew#1059).
     """
 
-    def __init__(self, said: str) -> None:
+    def __init__(self, said: str, *, incomplete: bool | None = None) -> None:
         super().__init__(said)
         self.tries: tuple[str, ...] = ()
+        self.incomplete = _incomplete(said) if incomplete is None else incomplete
+
+
+def _incomplete(text: str) -> bool:
+    """Does this error name a tool call the reply ended inside?"""
+    return any(said in text for said in INCOMPLETE_TOOL_CALL)
 
 
 def _message(error: Any) -> str:
@@ -200,14 +209,16 @@ def _malformed(status: int | str, error: Any) -> MalformedToolCall:
     """A broken tool call's error, from where its message begins to where it ends:
     LiteLLM's wrapping around it says nothing the record needs."""
     text = _message(error)
+    whole = error if isinstance(error, str) else json.dumps(error)
+    # From the whole error: the type that names it may be past what's kept.
+    incomplete = _incomplete(whole)
     found = [text.find(said) for said in MALFORMED_SAID if said in text]
     if not found:  # named by its type alone: the whole error
-        whole = error if isinstance(error, str) else json.dumps(error)
-        return MalformedToolCall(f"{status}: {whole[:300]}")
+        return MalformedToolCall(f"{status}: {whole[:300]}", incomplete=incomplete)
     said = text[min(found) :]
     for end in ("\n", " Received Model Group"):
         said = said.split(end, 1)[0]
-    return MalformedToolCall(f"{status}: {said[:300]}")
+    return MalformedToolCall(f"{status}: {said[:300]}", incomplete=incomplete)
 
 
 def _server_error(response: httpx.Response) -> ServiceUnavailableError | MalformedToolCall:
@@ -534,22 +545,42 @@ def _sent(
     sender: Callable[[dict[str, Any]], dict[str, Any]], body: dict[str, Any], detail: dict[str, Any]
 ) -> dict[str, Any]:
     """The sender's answer, asked again at once when the model server failed it for a tool
-    call the model wrote broken, `MALFORMED_RETRIES` times (crew#1057).
+    call the model wrote broken, `MALFORMED_RETRIES` times (crew#1057), each time told
+    what was wrong with the last (crew#1059).
 
     Each such failure goes on the call's own event as `malformed`, in order, beside its
     `retried`. After the last, it stands: a `MalformedToolCall`, with each try's error
     in `tries`, so the caller can count them too.
     """
     malformed: list[str] = []
+    asked = body
     while True:
         try:
-            return _answered(sender, body, detail)
+            return _answered(sender, asked, detail)
         except MalformedToolCall as exc:
             malformed.append(str(exc)[:400])
             detail["malformed"] = list(malformed)
             if len(malformed) > MALFORMED_RETRIES:
                 exc.tries = tuple(malformed)
                 raise
+            asked = _retold(body, exc)
+
+
+def _retold(body: dict[str, Any], exc: MalformedToolCall) -> dict[str, Any]:
+    """Ask again for a tool call the model server couldn't read, saying what was wrong with it.
+
+    The request again, with the note after its history. The same request fails the same
+    way: sampled again at the same context, the model repeats its habit, and
+    sprint-metrics' replay on 2026-12-04 broke the same `replace_text` three times running.
+    With the note it went through five times out of five (crew#1059). Only this try
+    carries it: the caller's history never does.
+    """
+    note = (
+        rulebook.says("call.tool_call_parses", "incomplete")
+        if exc.incomplete
+        else rulebook.says("call.tool_call_parses", "malformed")
+    )
+    return {**body, "messages": [*body["messages"], {"role": "user", "content": note}]}
 
 
 def _answered(

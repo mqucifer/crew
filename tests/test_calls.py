@@ -13,7 +13,7 @@ import httpx
 import pytest
 from pydantic import BaseModel, Field
 
-from crew_org import calls, events, rule_list
+from crew_org import calls, events, rule_list, rulebook
 from crew_org.events import EventKind, EventSink
 from crew_org.llm import backend_down
 
@@ -790,7 +790,6 @@ def test_a_broken_tool_call_is_asked_again_at_once_and_each_is_recorded(seen, pa
     )
     answered = conversing(fake)
     assert answered.finish_reason == "tool_calls" and len(fake.sent) == 3 and paused == []
-    assert fake.sent[0] == fake.sent[1] == fake.sent[2], "the same request each time"
     started, finished = llm_events(seen)
     assert finished.kind is EventKind.LLM_CALL_FINISHED and "malformed" not in started.detail
     assert finished.detail["malformed"] == list(answered.malformed)
@@ -798,6 +797,81 @@ def test_a_broken_tool_call_is_asked_again_at_once_and_each_is_recorded(seen, pa
         "Malformed Qwen4 tool call",
         "Incomplete Qwen4 tool call",
     ]
+
+
+# --- the retry says what was wrong with the broken call (crew#1059) ------------------------
+
+MALFORMED_NOTE = rulebook.says("call.tool_call_parses", "malformed")
+INCOMPLETE_NOTE = rulebook.says("call.tool_call_parses", "incomplete")
+
+
+def notes(sent):
+    """The notes a request carries after the conversation it was given."""
+    return [m["content"] for m in sent["messages"][1:]]
+
+
+def test_each_retry_carries_one_note_saying_what_was_wrong_with_the_last(seen, paused):
+    fake = transport(
+        httpx.Response(500, text=MALFORMED), httpx.Response(500, text=INCOMPLETE), tool_calls()
+    )
+    conversing(fake)
+    assert [notes(s) for s in fake.sent] == [[], [MALFORMED_NOTE], [INCOMPLETE_NOTE]]
+    assert fake.sent[1]["messages"][-1]["role"] == "user"
+    unnoted = [{k: v for k, v in s.items() if k != "messages"} for s in fake.sent]
+    assert unnoted[0] == unnoted[1] == unnoted[2], "otherwise the same request"
+
+
+def test_the_malformed_note_is_the_words_that_worked():
+    """The words that took the replay's call through five times out of five (crew#1059)."""
+    assert MALFORMED_NOTE == (
+        "Your last reply's tool call couldn't be read: some of an argument's text was outside "
+        "its <parameter=...> tags. Write every argument inside its own <parameter=name> ... "
+        "</parameter> tags, and make one tool call at a time."
+    )
+    assert "ended inside a tool call" in INCOMPLETE_NOTE
+
+
+@pytest.mark.parametrize(
+    ("body", "note"),
+    [(MALFORMED, MALFORMED_NOTE), (INCOMPLETE, INCOMPLETE_NOTE), (TYPED, INCOMPLETE_NOTE)],
+    ids=BROKEN.keys(),
+)
+@pytest.mark.parametrize("sender", [calls.post, calls.stream], ids=["post", "stream"])
+def test_the_note_is_chosen_by_how_the_server_named_the_failure(seen, paused, sender, body, note):
+    fake = transport(httpx.Response(500, text=body), tool_calls())
+    calls.converse(
+        "developer", [{"role": "system", "content": "s"}], [], send=partial(sender, transport=fake)
+    )
+    assert notes(fake.sent[1]) == [note]
+
+
+def test_an_error_chunk_typed_incomplete_gets_the_incomplete_note():
+    error = {"message": "the output ended inside a function", "type": "incomplete_tool_call"}
+    with pytest.raises(calls.MalformedToolCall) as raised:
+        calls.stream({"model": "m"}, transport=transport(error_chunk(**error, code=500)))
+    assert raised.value.incomplete
+    with pytest.raises(calls.MalformedToolCall) as raised:
+        calls.stream({"model": "m"}, transport=transport(error_chunk(**ERROR_CHUNK)))
+    assert not raised.value.incomplete
+
+
+def test_the_note_never_joins_the_callers_history(seen, paused):
+    history = [{"role": "system", "content": "s"}, {"role": "user", "content": "Fix it."}]
+    kept = json.loads(json.dumps(history))
+    proxy = Proxy(calls.MalformedToolCall("500: Malformed Qwen4 tool call: x"), reply(""))
+    calls.converse("developer", history, [], send=proxy)
+    assert history == kept
+    assert proxy.sent[1]["messages"] == [*kept, {"role": "user", "content": MALFORMED_NOTE}]
+
+
+def test_the_next_round_after_a_noted_retry_carries_no_note(seen, paused):
+    reading = called(("read_file", {"path": "src/metrics.py"}))
+    proxy = Proxy(calls.MalformedToolCall("500: Malformed Qwen4 tool call: x"), reading)
+    proxy.answers += [reply("Done."), GOOD]
+    assert ask(proxy, tools=[reader()]).approved
+    assert proxy.sent[1]["messages"][-1]["content"] == MALFORMED_NOTE
+    later = [m.get("content") for s in proxy.sent[2:] for m in s["messages"]]
+    assert MALFORMED_NOTE not in later
 
 
 def test_a_tool_round_or_an_answer_is_asked_again_too(seen, paused):

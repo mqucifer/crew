@@ -174,6 +174,8 @@ _DOWN = ("APIConnectionError", "InternalServerError", "ServiceUnavailableError",
 # as a 500, keeping the message; the type where it keeps that too.
 MALFORMED_SAID = ("Malformed Qwen4 tool call", "Incomplete Qwen4 tool call")
 MALFORMED_TOOL_CALL = ("malformed_tool_call", "incomplete_tool_call", *MALFORMED_SAID)
+# Of those, the ones that say the reply ended inside the call (crew#1059).
+INCOMPLETE_TOOL_CALL = ("incomplete_tool_call", "Incomplete Qwen4 tool call")
 
 
 def malformed_tool_call(text: str) -> bool:

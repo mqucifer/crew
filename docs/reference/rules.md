@@ -13,7 +13,7 @@ How often each fired, and the model time it cost, is `crew rules --events`.
 |---|---|
 | The crew's own decisions (`rules.Rule`) | 37 |
 | An answer's form refuses it | 40 |
-| The call layer refuses any answer | 4 |
+| The call layer refuses any answer | 5 |
 | A flow's own check sends the answer back | 30 |
 | A guard on a change sends it back | 0 |
 | An edit can't be applied, and why is sent back | 0 |
@@ -33,7 +33,7 @@ section; one no line holds for is unplaced, never guessed.
 
 | Category | Placed by | Rules |
 |---|---|---|
-| The answer parses and is complete (`answer_shape`) | the call layer's refusals, for every form<br>the answer names what it must, gives one answer, and finishes it<br>told at `refinement_crew:AnswerRow`, `refinement_crew:RepairedStory`, `refinement_crew:RowNotForStories` | 76 |
+| The answer parses and is complete (`answer_shape`) | the call layer's refusals, for every form<br>the answer names what it must, gives one answer, and finishes it<br>told at `refinement_crew:AnswerRow`, `refinement_crew:RepairedStory`, `refinement_crew:RowNotForStories` | 77 |
 | The work stays in the story (`scope`) | what work there is, and where it belongs<br>a step that asks to see more than it may<br>constitution §4, §6, §2, §13<br>told at `agents.yaml:architect`, `agents.yaml:architect.design_placement`, `agents.yaml:product_owner`, `agents.yaml:ux_designer`, `bug_triage_crew`, `design_crew:place_changes`, `refinement_crew:decompose_opening`, `refinement_crew:_delivered_block`, `refinement_crew:split_opening`, `settle_crew` | 54 |
 | A change applies cleanly (`edits`) | an edit that can't be applied, or rewrites a file whole; what the crew changes in the work by itself | 15 |
 | Tests prove the criteria (`evidence`) | tests that prove the criteria, and their runs<br>constitution §3, §7<br>told at `agents.yaml:business_analyst`, `agents.yaml:business_analyst.bug_triage`, `agents.yaml:qa_engineer`, `agents.yaml:qa_engineer.criteria_check`, `agents.yaml:qa_engineer.tasks`, `criteria_crew`, `qa_crew`, `refinement_crew:repair_opening` | 77 |
@@ -138,6 +138,7 @@ section; one no line holds for is unplaced, never guessed.
 | `call.schema`<br>The answer is valid JSON with every field of its form, each of its type.<br>Cases: `§5.2` (docs/ways-of-working.md:§5) | answer_shape | `pydantic, from the form's JSON schema` | Architect<br>Business Analyst<br>Code Reviewer<br>DevOps Engineer<br>Product Owner<br>QA Engineer<br>Scrum Master<br>Senior Engineer<br>UX Designer | §5 | calls.ask: `answer.model_validate` | ADR 0025 |
 | `call.the_answer_ran_on_as`<br>Refuse an answer that ran on as whitespace, saying where it went wrong. | answer_shape | `src/crew_org/calls.py:_runaway` | Architect<br>Business Analyst<br>Code Reviewer<br>DevOps Engineer<br>Product Owner<br>QA Engineer<br>Scrum Master<br>Senior Engineer<br>UX Designer | §16.1 (both cite crew#583; given to no role) | src/crew_org/calls.py:_runaway | ADR 0024<br>ADR 0025<br>crew#583<br>sprint-metrics#529 |
 | `call.the_answer_was_empty_you`<br>the answer was empty: you stopped before writing it. | answer_shape | `src/crew_org/calls.py:ask` | Architect<br>Business Analyst<br>Code Reviewer<br>DevOps Engineer<br>Product Owner<br>QA Engineer<br>Scrum Master<br>Senior Engineer<br>UX Designer | — | src/crew_org/calls.py:ask | — |
+| `call.tool_call_parses`<br>Ask again for a tool call the model server couldn't read, saying what was wrong with it. | answer_shape | `src/crew_org/calls.py:_retold` | Architect<br>Business Analyst<br>Code Reviewer<br>DevOps Engineer<br>Product Owner<br>QA Engineer<br>Scrum Master<br>Senior Engineer<br>UX Designer | §16.1 (both cite crew#583; given to no role) | src/crew_org/calls.py:_retold | ADR 0024<br>ADR 0025<br>crew#1059<br>crew#583<br>sprint-metrics#529 |
 
 ## A flow's own check sends the answer back
 
