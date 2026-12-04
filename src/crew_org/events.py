@@ -277,6 +277,7 @@ FIELDS: dict[EventKind, tuple[str, ...]] = {
         "cached_tokens",
         "total_tokens",
         "retried",
+        "malformed",
     ),
     EventKind.LLM_CALL_FAILED: (
         "model",
@@ -288,6 +289,7 @@ FIELDS: dict[EventKind, tuple[str, ...]] = {
         "error",
         "duration_s",
         "retried",
+        "malformed",
     ),
     EventKind.LLM_CALL_EMPTY: (),
     EventKind.LLM_CALL_REFUSED: (

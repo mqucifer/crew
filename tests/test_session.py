@@ -534,6 +534,47 @@ def test_a_failed_call_interrupts_the_session_and_blames_nothing(root, seen):
     assert kinds(seen, EventKind.LLM_CALL_FAILED)
 
 
+BROKEN_CALL = "500: Malformed Qwen4 tool call: text outside a parameter."
+
+
+def test_a_tool_call_the_server_failed_is_asked_again_and_counted_as_malformed(root, seen):
+    """crew#1057: a Developer session stopped at call 39 on 2026-12-04, read as down."""
+    blocked = said(("blocked", {"missing": "the rate's cap", "kind": "fact"}))
+    proxy = Proxy(calls.MalformedToolCall(BROKEN_CALL), blocked)
+    s, ending = run_session(root, proxy)
+    assert ending.how == "blocked" and s.calls == 1 and len(proxy.sent) == 2
+    assert s.troubles == [
+        {
+            "call": 1,
+            "kind": "malformed",
+            "prompt_tokens": 1000,
+            "error": BROKEN_CALL,
+            "retried": True,
+        }
+    ]
+    (ended,) = kinds(seen, EventKind.SESSION_ENDED)
+    assert ended.detail["troubles"] == s.troubles
+
+
+def test_a_tool_call_broken_past_its_retries_is_the_sessions_own_failure(root, seen):
+    from crew_org.llm import ModelUnavailable, reraise_if_down
+
+    tries = calls.MALFORMED_RETRIES + 1
+    proxy = Proxy(*(calls.MalformedToolCall(BROKEN_CALL) for _ in range(tries)))
+    s, ending = run_session(root, proxy)
+    assert (ending.how, ending.why) == ("interrupted", "call_failed")
+    assert isinstance(ending.error, calls.MalformedToolCall)
+    try:
+        reraise_if_down(ending.error)
+    except ModelUnavailable:
+        pytest.fail("a broken tool call stopped the tick as a down backend")
+    assert [(t["call"], t["kind"], t["retried"]) for t in s.troubles] == [
+        *[(1, "malformed", True)] * (tries - 1),
+        (1, "malformed", False),
+    ]
+    assert len(kinds(seen, EventKind.LLM_CALL_FAILED)) == 1
+
+
 def test_a_container_thats_gone_interrupts_the_session(root):
     gone = Fake({"uv run pytest": (GONE, "the workspace container is gone")})
     _, ending = run_session(root, Proxy(said(("run", {"what": "suite"}))), gone)

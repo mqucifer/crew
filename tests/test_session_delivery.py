@@ -648,6 +648,18 @@ def test_an_interrupted_session_keeps_its_checkpoint_and_the_next_resumes_it(ws,
     assert (Held.instances[-1].worktree / "a.py").read_text() == "a = 1\n"
 
 
+def test_a_session_a_broken_tool_call_interrupted_is_resumed_not_a_down_backend(ws, deliver):
+    """crew#1057: past its retries, it's the session's own call failure; the tick goes on."""
+    from crew_org.calls import MalformedToolCall
+
+    broken = MalformedToolCall("500: Malformed Qwen4 tool call: text outside a parameter.")
+    said = {"error": f"MalformedToolCall: {broken}"}
+    ending = Ending("interrupted", said, why="call_failed", error=broken)
+    with pytest.raises(SessionInterrupted) as raised:
+        deliver(ws, Sessions({"ending": ending}), Routes())
+    assert raised.value.service == "a model call"
+
+
 # --- every step that can fail has a handled ending (the Sponsor, on crew#778) ----
 
 

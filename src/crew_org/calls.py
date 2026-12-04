@@ -39,7 +39,14 @@ from crew_org import rulebook
 from crew_org.constitution import excerpt
 from crew_org.cut_text import check_not_cut_at_a_quote
 from crew_org.events import EventKind, record
-from crew_org.llm import DEFAULT_MAX_TOKENS, DEFAULT_TIMEOUT, api_key, base_url
+from crew_org.llm import (
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_TIMEOUT,
+    MALFORMED_SAID,
+    api_key,
+    base_url,
+    malformed_tool_call,
+)
 from crew_org.permissions import load_agents
 
 # Three attempts, as CrewAI gave: the first, and two that are told why.
@@ -66,6 +73,11 @@ RUNAWAY_TAIL = 300
 # Four from 2026-10-26 to 11-03 each cost their phase a tick, about 30 minutes.
 # One try more, not a backoff: a second failure stands, as before.
 RETRY_PAUSE = 10.0
+# Times a request is asked again when the model server failed it for a tool call the
+# model wrote broken (crew#1057). The server is fine and sampling differs each try, so
+# it's asked at once. A Developer session stopped at call 39 on 2026-12-04, read as a
+# down backend. After the last, the failure is the call's own.
+MALFORMED_RETRIES = 2
 
 
 @dataclass(frozen=True)
@@ -155,10 +167,48 @@ class NoResponse(ServiceUnavailableError):
     """
 
 
-def _unavailable(response: httpx.Response) -> ServiceUnavailableError:
-    """The proxy's 5xx, as a backend that's down; one that never reached the model, as that."""
+class MalformedToolCall(RuntimeError):
+    """The model wrote a broken tool call, and the model server failed the request for it.
+
+    A bad reply, not a server that's down (crew#1057): LiteLLM passes it on as a 500, or
+    as an error inside a stream. `_sent` asks again, `MALFORMED_RETRIES` times; the last
+    stands as the call's own failure, and `tries` holds each one's error.
+    """
+
+    def __init__(self, said: str) -> None:
+        super().__init__(said)
+        self.tries: tuple[str, ...] = ()
+
+
+def _malformed(status: int | str, text: str) -> MalformedToolCall:
+    """A broken tool call's error, from where its message begins: LiteLLM's wrapping before
+    it says nothing the record needs."""
+    found = [text.find(said) for said in MALFORMED_SAID if said in text]
+    if not found:  # named by its type alone: the whole error
+        return MalformedToolCall(f"{status}: {text[:300]}")
+    said = text[min(found) :]
+    for end in ('"', "\n", "\\n", " Received Model Group"):
+        said = said.split(end, 1)[0]
+    return MalformedToolCall(f"{status}: {said[:300]}")
+
+
+def _server_error(response: httpx.Response) -> ServiceUnavailableError | MalformedToolCall:
+    """The proxy's 5xx, as a backend that's down; one that never reached the model, as that;
+    one for a tool call the model wrote broken, as the model's bad reply (crew#1057)."""
+    if malformed_tool_call(response.text):
+        return _malformed(response.status_code, response.text)
     kind = NoResponse if "Connection error" in response.text else ServiceUnavailableError
     return kind(f"{response.status_code}: {response.text[:300]}")
+
+
+def _stream_error(error: Any) -> ServiceUnavailableError | MalformedToolCall:
+    """An error the server sent inside a stream, in place of the rest of the answer: a broken
+    tool call's, as the model's bad reply; any other, as a 5xx is read, a server that's down."""
+    text = json.dumps(error) if isinstance(error, dict | list) else str(error)
+    code = (error.get("code") or 500) if isinstance(error, dict) else 500
+    if malformed_tool_call(text):
+        return _malformed(code, text)
+    return ServiceUnavailableError(f"{code} in the stream: {text[:300]}")
 
 
 def role_spec(key: str, step: str | None = None) -> dict[str, Any]:
@@ -365,7 +415,7 @@ def post(
             raise
         raise _lost(exc, answered) from exc
     if response.status_code >= 500:
-        raise _unavailable(response)
+        raise _server_error(response)
     response.raise_for_status()
     result: dict[str, Any] = response.json()
     return result
@@ -399,17 +449,31 @@ def stream(
             answered = True
             if response.status_code >= 500:
                 response.read()
-                raise _unavailable(response)
+                raise _server_error(response)
             if response.status_code >= 400:
                 response.read()
             response.raise_for_status()
             for line in response.iter_lines():
+                # The server's error in place of the rest of the answer (crew#1057): a
+                # chunk carrying `error`, or a line that isn't a chunk at all. How LiteLLM
+                # passes SGLang's in-stream error on isn't known, so both are read. The
+                # answer's own text is only ever read inside a chunk, so it's never taken
+                # for one.
                 if not line.startswith("data:"):
+                    if malformed_tool_call(line):
+                        raise _malformed(500, line)
                     continue
                 data = line.removeprefix("data:").strip()
                 if data == "[DONE]":
                     break
-                chunk = json.loads(data)
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    if malformed_tool_call(data):
+                        raise _malformed(500, data) from None
+                    raise
+                if isinstance(chunk, dict) and chunk.get("error"):
+                    raise _stream_error(chunk["error"])
                 response_id = chunk.get("id") or response_id
                 usage = chunk.get("usage") or usage
                 for choice in chunk.get("choices") or []:
@@ -434,6 +498,28 @@ def stream(
 
 
 def _sent(
+    sender: Callable[[dict[str, Any]], dict[str, Any]], body: dict[str, Any], detail: dict[str, Any]
+) -> dict[str, Any]:
+    """The sender's answer, asked again at once when the model server failed it for a tool
+    call the model wrote broken, `MALFORMED_RETRIES` times (crew#1057).
+
+    Each such failure goes on the call's own event as `malformed`, in order, beside its
+    `retried`. After the last, it stands: a `MalformedToolCall`, with each try's error
+    in `tries`, so the caller can count them too.
+    """
+    malformed: list[str] = []
+    while True:
+        try:
+            return _answered(sender, body, detail)
+        except MalformedToolCall as exc:
+            malformed.append(str(exc)[:400])
+            detail["malformed"] = list(malformed)
+            if len(malformed) > MALFORMED_RETRIES:
+                exc.tries = tuple(malformed)
+                raise
+
+
+def _answered(
     sender: Callable[[dict[str, Any]], dict[str, Any]], body: dict[str, Any], detail: dict[str, Any]
 ) -> dict[str, Any]:
     """The sender's answer, asked once more after a pause when the first never got a response.
@@ -681,12 +767,14 @@ def _use_tools(
 
 @dataclass(frozen=True)
 class Answered:
-    """One call of a conversation: the model's message, why it stopped, its tokens, its time."""
+    """One call of a conversation: the model's message, why it stopped, its tokens, its time,
+    and the error of each try before it that the server failed as a broken tool call."""
 
     message: dict[str, Any]
     finish_reason: str | None
     usage: dict[str, int]
     seconds: float
+    malformed: tuple[str, ...] = ()
 
 
 def converse(
@@ -752,7 +840,9 @@ def converse(
     )
     record(EventKind.LLM_CALL_FINISHED, spec["role"], role=spec["role"], **call)
     _trace(began, call, spec["role"])
-    return Answered(message, choice.get("finish_reason"), usage, seconds)
+    return Answered(
+        message, choice.get("finish_reason"), usage, seconds, tuple(call.get("malformed") or ())
+    )
 
 
 # Each set of rule ids a prompt gave, by its hash, already written in full by this

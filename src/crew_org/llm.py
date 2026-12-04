@@ -168,6 +168,18 @@ def down(url: str, detail: str) -> str:
 # dead backend, and treating it as one would stop a tick that was working.
 _DOWN = ("APIConnectionError", "InternalServerError", "ServiceUnavailableError", "NoResponse")
 
+# How the model server names a tool call the model wrote broken (crew#1057): SGLang's
+# Qwen4 parser fails the request on purpose, "so clients can retry"
+# (sgl-project/sglang#55185), with these error types and messages. LiteLLM passes it on
+# as a 500, keeping the message; the type where it keeps that too.
+MALFORMED_SAID = ("Malformed Qwen4 tool call", "Incomplete Qwen4 tool call")
+MALFORMED_TOOL_CALL = ("malformed_tool_call", "incomplete_tool_call", *MALFORMED_SAID)
+
+
+def malformed_tool_call(text: str) -> bool:
+    """Does this error's text name a tool call the model wrote broken?"""
+    return any(said in text for said in MALFORMED_TOOL_CALL)
+
 
 def backend_down(exc: BaseException) -> bool:
     """Is this a model backend that can't be reached, anywhere in the chain?
@@ -176,11 +188,16 @@ def backend_down(exc: BaseException) -> bool:
     check) or for the infrastructure's. Only the first is the card's: a dead
     backend recorded as a card failure is retried, then blocked as a prompt
     defect, and the card is blamed for a server that was switched off (#153).
+
+    A broken tool call is the model's bad reply, though it comes as a 500
+    (crew#1057): met first in the chain, it's never down, whatever led to it.
     """
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
+        if type(current).__name__ == "MalformedToolCall" or malformed_tool_call(str(current)):
+            return False
         if type(current).__name__ in _DOWN or "Connection error" in str(current):
             return True
         current = current.__cause__ or current.__context__
