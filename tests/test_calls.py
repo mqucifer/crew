@@ -610,3 +610,262 @@ def test_a_refused_answer_is_asked_again_as_a_refusal_not_a_lost_connection(seen
     fake = transport(streamed("not json"), streamed(GOOD))
     assert ask(partial(calls.stream, transport=fake)).approved
     assert paused == [] and not any("retried" in e.detail for e in llm_events(seen))
+
+
+# --- a tool call the model wrote broken is a bad reply, asked again (crew#1057) -------------
+
+
+def litellm_500(said, kind=None):
+    """LiteLLM's 500 passing on SGLang's failure, as its log showed it on 2026-12-04."""
+    message = (
+        f"litellm.InternalServerError: InternalServerError: OpenAIException - {said}. "
+        "Received Model Group=crew-code-think\nAvailable Model Group Fallbacks=None"
+    )
+    return json.dumps({"error": {"message": message, "type": kind, "param": None, "code": "500"}})
+
+
+MALFORMED = litellm_500("Malformed Qwen4 tool call: text outside a parameter")
+INCOMPLETE = litellm_500("Incomplete Qwen4 tool call: the output ended inside a parameter")
+# LiteLLM kept SGLang's type, and the message without its opening.
+TYPED = litellm_500("the output ended inside a function", kind="incomplete_tool_call")
+BROKEN = {"malformed": MALFORMED, "incomplete": INCOMPLETE, "typed": TYPED}
+
+
+def tool_calls():
+    return httpx.Response(200, json=reply("", finish="tool_calls"))
+
+
+def conversing(fake):
+    return calls.converse(
+        "developer",
+        [{"role": "system", "content": "s"}],
+        [],
+        send=partial(calls.post, transport=fake),
+    )
+
+
+@pytest.mark.parametrize("body", BROKEN.values(), ids=BROKEN.keys())
+@pytest.mark.parametrize("sender", [calls.post, calls.stream], ids=["post", "stream"])
+def test_a_500_naming_a_broken_tool_call_is_the_models_bad_reply_not_down(sender, body):
+    fake = transport(httpx.Response(500, text=body))
+    with pytest.raises(calls.MalformedToolCall) as raised:
+        sender({"model": "crew-code-think"}, transport=fake)
+    assert not backend_down(raised.value)
+
+
+def test_the_error_kept_is_sglangs_own_words():
+    with pytest.raises(calls.MalformedToolCall) as raised:
+        calls.post({"model": "m"}, transport=transport(httpx.Response(500, text=MALFORMED)))
+    assert str(raised.value) == "500: Malformed Qwen4 tool call: text outside a parameter."
+
+
+@pytest.mark.parametrize("sender", [calls.post, calls.stream], ids=["post", "stream"])
+@pytest.mark.parametrize(
+    "answer",
+    [httpx.Response(500, text=LITELLM_MODEL_ERROR), httpx.Response(503, text="no backend")],
+    ids=["model-500", "503"],
+)
+def test_any_other_5xx_still_means_down(sender, answer):
+    with pytest.raises(calls.ServiceUnavailableError) as raised:
+        sender({"model": "m"}, transport=transport(answer))
+    assert backend_down(raised.value)
+
+
+def chunk(text):
+    return f"data: {json.dumps({'id': 's1', 'choices': [{'delta': {'content': text}}]})}\n\n"
+
+
+def stream_of(*lines, then=None):
+    """A stream that began, sent these lines, then ended or broke with `then`."""
+
+    class Lines(httpx.SyncByteStream):
+        def __iter__(self):
+            for line in lines:
+                yield line.encode()
+            if then is not None:
+                raise then
+
+    return httpx.Response(200, stream=Lines())
+
+
+ERROR_CHUNK = {
+    "message": "Malformed Qwen4 tool call: text outside a parameter",
+    "type": "malformed_tool_call",
+    "code": 500,
+}
+
+
+def test_an_error_chunk_in_the_stream_naming_a_broken_tool_call_is_one():
+    answer = stream_of(chunk('{"approved": '), f"data: {json.dumps({'error': ERROR_CHUNK})}\n\n")
+    with pytest.raises(calls.MalformedToolCall) as raised:
+        calls.stream({"model": "m"}, transport=transport(answer))
+    assert str(raised.value) == "500: Malformed Qwen4 tool call: text outside a parameter"
+    assert not backend_down(raised.value)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "event: error\n\ndata: Incomplete Qwen4 tool call: the output ended inside a parameter\n\n",
+        "Incomplete Qwen4 tool call: the output ended inside a parameter\n\n",
+    ],
+    ids=["error-event", "bare-line"],
+)
+def test_a_stream_that_breaks_after_naming_a_broken_tool_call_is_one(line):
+    broke = httpx.RemoteProtocolError("peer closed connection without sending complete body")
+    answer = stream_of(chunk('{"approved": '), line, then=broke)
+    with pytest.raises(calls.MalformedToolCall) as raised:
+        calls.stream({"model": "m"}, transport=transport(answer))
+    assert not backend_down(raised.value)
+
+
+def error_chunk(**error):
+    return stream_of(chunk('{"approved": '), f"data: {json.dumps({'error': error})}\n\n")
+
+
+@pytest.mark.parametrize("code", [500, "503", None], ids=["500", "503", "no-code"])
+def test_another_error_in_the_stream_with_a_5xx_or_no_code_means_down(code):
+    error = {"message": "CUDA out of memory", "type": "internal_error"}
+    answer = error_chunk(**error, **({} if code is None else {"code": code}))
+    with pytest.raises(calls.ServiceUnavailableError) as raised:
+        calls.stream({"model": "m"}, transport=transport(answer))
+    assert backend_down(raised.value) and "CUDA out of memory" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("code", "status"),
+    [(400, 400), ("429", 429), ("context_length_exceeded", 400)],
+    ids=["400", "429", "named"],
+)
+def test_an_error_in_the_stream_with_a_4xx_is_the_calls_own_not_down(code, status):
+    """As a 4xx status is: a down backend would stop the tick, and every one after it."""
+    from crew_org.llm import reraise_if_down
+    from crew_org.tools.remote_errors import transient_remote
+
+    answer = error_chunk(message="too long or too many", type="invalid_request_error", code=code)
+    with pytest.raises(httpx.HTTPStatusError) as raised:
+        calls.stream({"model": "m"}, transport=transport(answer))
+    assert raised.value.response.status_code == status
+    assert not backend_down(raised.value) and transient_remote(raised.value) is None
+    reraise_if_down(raised.value)  # raises nothing
+
+
+def test_a_stream_that_drops_naming_nothing_still_means_down():
+    """Nothing says why it broke, so it reads as a lost connection does (`_lost`)."""
+    broke = httpx.RemoteProtocolError("peer closed connection without sending complete body")
+    answer = stream_of(chunk('{"approved": '), then=broke)
+    with pytest.raises(calls.ServiceUnavailableError) as raised:
+        calls.stream({"model": "m"}, transport=transport(answer))
+    assert not isinstance(raised.value, calls.MalformedToolCall) and backend_down(raised.value)
+
+
+def test_an_outage_after_a_broken_tool_call_still_ends_down(seen, paused):
+    fake = transport(httpx.Response(500, text=MALFORMED), httpx.Response(503, text="no backend"))
+    with pytest.raises(calls.ServiceUnavailableError) as raised:
+        conversing(fake)
+    assert backend_down(raised.value) and len(fake.sent) == 2
+    failed = llm_events(seen)[-1]
+    assert failed.kind is EventKind.LLM_CALL_FAILED
+    assert failed.detail["malformed"] == [
+        "500: Malformed Qwen4 tool call: text outside a parameter."
+    ]
+
+
+def test_a_reason_with_a_quoted_name_is_kept_to_its_end():
+    said = 'Malformed Qwen4 tool call: text outside parameter "path" of function "view"'
+    with pytest.raises(calls.MalformedToolCall) as raised:
+        calls.post({"model": "m"}, transport=transport(httpx.Response(500, text=litellm_500(said))))
+    assert str(raised.value) == f"500: {said}."
+
+
+def test_an_answer_that_mentions_a_broken_tool_call_is_only_an_answer():
+    text = '{"approved": true, "why": "Malformed Qwen4 tool call is handled"}'
+    data = calls.stream({"model": "m"}, transport=transport(streamed(text)))
+    assert data["choices"][0]["message"]["content"] == text
+
+
+def test_a_broken_tool_call_is_asked_again_at_once_and_each_is_recorded(seen, paused):
+    fake = transport(
+        httpx.Response(500, text=MALFORMED), httpx.Response(500, text=INCOMPLETE), tool_calls()
+    )
+    answered = conversing(fake)
+    assert answered.finish_reason == "tool_calls" and len(fake.sent) == 3 and paused == []
+    assert fake.sent[0] == fake.sent[1] == fake.sent[2], "the same request each time"
+    started, finished = llm_events(seen)
+    assert finished.kind is EventKind.LLM_CALL_FINISHED and "malformed" not in started.detail
+    assert finished.detail["malformed"] == list(answered.malformed)
+    assert [m.split(":")[1].strip() for m in answered.malformed] == [
+        "Malformed Qwen4 tool call",
+        "Incomplete Qwen4 tool call",
+    ]
+
+
+def test_a_tool_round_or_an_answer_is_asked_again_too(seen, paused):
+    reading = called(("read_file", {"path": "src/metrics.py"}))
+    proxy = Proxy(calls.MalformedToolCall("500: Malformed Qwen4 tool call: x"), reading)
+    proxy.answers += [reply("Done."), calls.MalformedToolCall("500: Incomplete Qwen4 tool call")]
+    proxy.answers += [GOOD]
+    assert ask(proxy, tools=[reader()]).approved
+    assert len(proxy.sent) == 5
+    first_round = [e for e in llm_events(seen) if e.detail.get("round") == 1]
+    assert first_round[-1].detail["malformed"] == ["500: Malformed Qwen4 tool call: x"]
+    answer = [e for e in llm_events(seen) if e.detail.get("try") == 1]
+    assert answer[-1].detail["malformed"] == ["500: Incomplete Qwen4 tool call"]
+
+
+def test_a_tool_round_broken_past_its_retries_is_recorded_as_failed(seen, paused):
+    tries = calls.MALFORMED_RETRIES + 1
+    proxy = Proxy(
+        *(calls.MalformedToolCall("500: Malformed Qwen4 tool call: x") for _ in range(tries))
+    )
+    with pytest.raises(calls.MalformedToolCall):
+        ask(proxy, tools=[reader()])
+    failed = llm_events(seen)[-1]
+    assert (failed.kind, failed.detail["round"]) == (EventKind.LLM_CALL_FAILED, 1)
+    assert failed.detail["malformed"] == ["500: Malformed Qwen4 tool call: x"] * tries
+
+
+def test_after_the_last_retry_it_is_the_calls_own_failure_never_model_unavailable(seen, paused):
+    from crew_org.llm import ModelUnavailable, reraise_if_down
+
+    tries = calls.MALFORMED_RETRIES + 1
+    fake = transport(*(httpx.Response(500, text=MALFORMED) for _ in range(tries)), tool_calls())
+    with pytest.raises(calls.MalformedToolCall) as raised:
+        conversing(fake)
+    assert len(fake.sent) == tries and len(raised.value.tries) == tries
+    assert not backend_down(raised.value)
+    try:
+        reraise_if_down(raised.value)
+    except ModelUnavailable:
+        pytest.fail("a broken tool call stopped the tick as a down backend")
+    failed = llm_events(seen)[-1]
+    assert failed.kind is EventKind.LLM_CALL_FAILED
+    assert failed.detail["malformed"] == list(raised.value.tries)
+    assert failed.detail["error"].startswith("MalformedToolCall: 500: Malformed Qwen4 tool call")
+
+
+def test_the_retries_are_the_limit_set(seen, paused, monkeypatch):
+    monkeypatch.setattr(calls, "MALFORMED_RETRIES", 0)
+    fake = transport(httpx.Response(500, text=MALFORMED), tool_calls())
+    with pytest.raises(calls.MalformedToolCall):
+        conversing(fake)
+    assert len(fake.sent) == 1
+
+
+def test_a_broken_tool_call_after_a_lost_connection_is_still_not_down(seen, paused):
+    """The broken call is raised while the lost connection is handled: the chain has both."""
+    tries = calls.MALFORMED_RETRIES + 1
+    broken = [httpx.Response(500, text=MALFORMED) for _ in range(tries)]
+    fake = transport(*broken[:-1], no_answer("connect"), broken[-1])
+    with pytest.raises(calls.MalformedToolCall) as raised:
+        conversing(fake)
+    assert isinstance(raised.value.__context__, calls.NoResponse)
+    assert not backend_down(raised.value)
+
+
+def test_a_client_librarys_500_naming_a_broken_tool_call_is_not_down():
+    class InternalServerError(Exception):
+        pass
+
+    assert not backend_down(InternalServerError(json.loads(MALFORMED)["error"]["message"]))
+    assert backend_down(InternalServerError("Error code: 500 - CUDA out of memory"))

@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from crew_org.calls import Answered, converse, role_spec
+from crew_org.calls import Answered, MalformedToolCall, converse, role_spec
 from crew_org.events import EventKind, record
 from crew_org.rulebook import Refusal
 from crew_org.session import signals
@@ -133,7 +133,9 @@ class Session:
     watch: Signals = field(default_factory=Signals)
     # Each compaction, in order: a long session compacts each time it reaches the limit.
     compactions: list[dict[str, Any]] = field(default_factory=list)
-    # Each empty, cut-off or malformed answer, with its call's prompt size.
+    # Each empty, cut-off or malformed answer, with its call's prompt size. Malformed is
+    # a tool call's arguments the session couldn't read, or one the server failed and
+    # the call layer asked again, with its `error` and whether it was `retried`.
     troubles: list[dict[str, Any]] = field(default_factory=list)
     history: list[Any] = field(default_factory=list)
     _chars_per_token: float = 0.0  # from the last call, to estimate the next prompt
@@ -166,6 +168,17 @@ class Session:
                     turn=self.calls + 1,
                 )
             except Exception as exc:  # noqa: BLE001 - a failed call interrupts, never blames
+                # Broken tool calls to the last retry: the session's own model failure,
+                # never a server that's down (crew#1057).
+                if isinstance(exc, MalformedToolCall):
+                    for i, said in enumerate(exc.tries, 1):
+                        self._trouble(
+                            "malformed",
+                            {},
+                            call=self.calls + 1,
+                            error=said[:200],
+                            retried=i < len(exc.tries),
+                        )
                 ending = Ending(
                     "interrupted",
                     {"error": f"{type(exc).__name__}: {str(exc)[:300]}"},
@@ -175,6 +188,9 @@ class Session:
                 )
                 break
             self.calls += 1
+            # Each try the server failed as a broken tool call, asked again (crew#1057).
+            for said in answered.malformed:
+                self._trouble("malformed", answered.usage, error=said[:200], retried=True)
             self.model_s += answered.seconds
             self.usage.update(answered.usage)
             if answered.usage.get("prompt_tokens"):
@@ -458,9 +474,16 @@ class Session:
             **seen,
         )
 
-    def _trouble(self, kind: str, usage: dict[str, int], **more: Any) -> None:
+    def _trouble(
+        self, kind: str, usage: dict[str, int], *, call: int | None = None, **more: Any
+    ) -> None:
         self.troubles.append(
-            {"call": self.calls, "kind": kind, "prompt_tokens": usage.get("prompt_tokens"), **more}
+            {
+                "call": self.calls if call is None else call,
+                "kind": kind,
+                "prompt_tokens": usage.get("prompt_tokens"),
+                **more,
+            }
         )
 
     def _stopped(self, stop: str, missing: str, seen: dict[str, Any]) -> Ending:

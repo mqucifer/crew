@@ -22,7 +22,7 @@ How often each fired, and the model time it cost, is `crew rules --events`.
 | The crew changes the work itself, and records it | 3 |
 | The crew holds work back, said only in words | 12 |
 | The tick decides a card's handling, found by the decision-point audit | 85 |
-| A setting that changes what the tick does | 218 |
+| A setting that changes what the tick does | 219 |
 | Told, and not checked by anything above | 150 |
 
 ## Categories
@@ -33,7 +33,7 @@ section; one no line holds for is unplaced, never guessed.
 
 | Category | Placed by | Rules |
 |---|---|---|
-| The answer parses and is complete (`answer_shape`) | the call layer's refusals, for every form<br>the answer names what it must, gives one answer, and finishes it<br>told at `refinement_crew:AnswerRow`, `refinement_crew:RepairedStory`, `refinement_crew:RowNotForStories` | 75 |
+| The answer parses and is complete (`answer_shape`) | the call layer's refusals, for every form<br>the answer names what it must, gives one answer, and finishes it<br>told at `refinement_crew:AnswerRow`, `refinement_crew:RepairedStory`, `refinement_crew:RowNotForStories` | 76 |
 | The work stays in the story (`scope`) | what work there is, and where it belongs<br>a step that asks to see more than it may<br>constitution §4, §6, §2, §13<br>told at `agents.yaml:architect`, `agents.yaml:architect.design_placement`, `agents.yaml:product_owner`, `agents.yaml:ux_designer`, `bug_triage_crew`, `design_crew:place_changes`, `refinement_crew:decompose_opening`, `refinement_crew:_delivered_block`, `refinement_crew:split_opening`, `settle_crew` | 54 |
 | A change applies cleanly (`edits`) | an edit that can't be applied, or rewrites a file whole; what the crew changes in the work by itself | 15 |
 | Tests prove the criteria (`evidence`) | tests that prove the criteria, and their runs<br>constitution §3, §7<br>told at `agents.yaml:business_analyst`, `agents.yaml:business_analyst.bug_triage`, `agents.yaml:qa_engineer`, `agents.yaml:qa_engineer.criteria_check`, `agents.yaml:qa_engineer.tasks`, `criteria_crew`, `qa_crew`, `refinement_crew:repair_opening` | 77 |
@@ -417,6 +417,7 @@ Put each back. A check the criteria say is wrong is replaced by the right one, n
 | `config.const.calls.ATTEMPTS`<br>Three attempts, as CrewAI gave: the first, and two that are told why. | answer_shape | `src/crew_org/calls.py:ATTEMPTS` | — | — | src/crew_org/calls.py:ATTEMPTS | — |
 | `config.const.calls.ECHO_CHARS`<br>Of a refused answer, how much is sent back with its reason: enough to see what was wrong with it, not a second copy of a long answer. | answer_shape | `src/crew_org/calls.py:ECHO_CHARS` | — | — | src/crew_org/calls.py:ECHO_CHARS | — |
 | `config.const.calls.EMPTY_LIMIT`<br>Empty answers in a row before the call gives up early. | answer_shape | `src/crew_org/calls.py:EMPTY_LIMIT` | — | — | src/crew_org/calls.py:EMPTY_LIMIT | crew#312<br>sprint-metrics#567 |
+| `config.const.calls.MALFORMED_RETRIES`<br>Times a request is asked again when the model server failed it for a tool call the model wrote broken (crew#1057). | answer_shape | `src/crew_org/calls.py:MALFORMED_RETRIES` | — | — | src/crew_org/calls.py:MALFORMED_RETRIES | crew#1057 |
 | `config.const.calls.RETRY_PAUSE`<br>Seconds before a call that never got a response is asked once more (crew#1020). | answer_shape | `src/crew_org/calls.py:RETRY_PAUSE` | — | — | src/crew_org/calls.py:RETRY_PAUSE | crew#1020 |
 | `config.const.calls.RUNAWAY_CHARS`<br>Whitespace in a row, in an answer's JSON, that means it has run away. | answer_shape | `src/crew_org/calls.py:RUNAWAY_CHARS` | — | — | src/crew_org/calls.py:RUNAWAY_CHARS | sprint-metrics#567 |
 | `config.const.calls.RUNAWAY_TAIL`<br>How much of the answer before the run is shown to the model with the reason. | answer_shape | `src/crew_org/calls.py:RUNAWAY_TAIL` | — | — | src/crew_org/calls.py:RUNAWAY_TAIL | — |
