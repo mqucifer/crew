@@ -23,6 +23,16 @@ call.the_answer_ran_on_as:
 call.the_answer_was_empty_you:
   messages:
     default: 'the answer was empty: you stopped before writing it. Think less and write the whole answer'
+call.tool_call_parses:
+  messages:
+    incomplete: 'Your last reply ended inside a tool call, so the call couldn''t be read. Finish every
+      argument inside its own <parameter=name> ... </parameter> tags, close the call, and make one tool
+      call at a time.'
+    malformed: 'Your last reply''s tool call couldn''t be read: some of an argument''s text was outside
+      its <parameter=...> tags. Write every argument inside its own <parameter=name> ... </parameter> tags,
+      and make one tool call at a time.'
+  origin:
+  - crew#1059
 check.goal_look_crew.check_epics:
   description: Refused if it names an epic that isn't the Goal's, or, for the reader, leaves out an epic
     it read.

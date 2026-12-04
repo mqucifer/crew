@@ -928,10 +928,12 @@ def _passed_check_rules() -> list[Entry]:
     return list(out.values())
 
 
-# The call layer's own refusals: what every answer is held to before its step's rules.
+# The call layer's own refusals: what every answer is held to before its step's rules. A
+# tool call the model server can't read is refused by the server, and `_retold` says why.
 _CALL_LAYER = (
     ("crew_org.calls", "ask"),
     ("crew_org.calls", "_runaway"),
+    ("crew_org.calls", "_retold"),
     ("crew_org.cut_text", "check_not_cut_at_a_quote"),
 )
 
