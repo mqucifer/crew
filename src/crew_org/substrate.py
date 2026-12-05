@@ -20,6 +20,15 @@ from pydantic import BaseModel
 
 STRUCTURED_TRIALS = 5
 TIMEOUT = 30.0
+# The constrained-JSON probe tests the grammar, so its budget must never be what
+# fails it. crew-local thinks first: Qwen4 spends 200-470 tokens before the JSON,
+# and at 512 a try was cut off mid-string and read as a grammar fault (crew#1061).
+# At 4096 the same request was valid 3/3, 435-697 tokens in all.
+STRUCTURED_MAX_TOKENS = 4096
+# Time for the whole budget at the Spark's slowest measured decode, the 27B's
+# ~31 tok/s for one request (about 130 s), so a long think ends on its tokens,
+# not on the client's clock.
+STRUCTURED_TIMEOUT = 180.0
 
 
 class Status(StrEnum):
@@ -99,12 +108,12 @@ def probe_models(base_url: str) -> tuple[ProbeResult, str | None]:
     )
 
 
-def _chat(base_url: str, model: str, **body) -> dict:
+def _chat(base_url: str, model: str, *, timeout: float = TIMEOUT, **body) -> dict:
     r = httpx.post(
         f"{base_url}/chat/completions",
         json={"model": model, **body},
         headers=_headers(),
-        timeout=TIMEOUT,
+        timeout=timeout,
     )
     r.raise_for_status()
     return r.json()
@@ -344,10 +353,17 @@ def probe_structured_output(
 
     The whole output_pydantic typed-state design rests on this. One lucky pass
     proves nothing, so it is run repeatedly.
+
+    It asks with thinking on, as the roles do, so the grammar is tested where
+    it starts: after the reasoning parser has taken the thinking out. A try cut
+    off by its budget says `finish: length`, and the hint then names the budget,
+    not the grammar backend, since the fix for one is no fix for the other.
     """
     ok = 0
+    cut_off = 0
     last_error = ""
     for _ in range(trials):
+        finish = None
         try:
             out = _chat(
                 base_url,
@@ -362,17 +378,29 @@ def probe_structured_output(
                     "type": "json_schema",
                     "json_schema": {"name": "story", "schema": STORY_SCHEMA, "strict": True},
                 },
-                max_tokens=512,
+                max_tokens=STRUCTURED_MAX_TOKENS,
                 temperature=0.0,
+                timeout=STRUCTURED_TIMEOUT,
             )
-            payload = json.loads(out["choices"][0]["message"]["content"])
+            choice = out["choices"][0]
+            finish = choice.get("finish_reason")
+            payload = json.loads(choice["message"]["content"])
             if all(k in payload for k in STORY_SCHEMA["required"]):
                 ok += 1
-            else:
-                last_error = f"missing keys in {sorted(payload)}"
+                continue
+            last_error = f"missing keys in {sorted(payload)}"
         except Exception as exc:  # noqa: BLE001
             last_error = f"{type(exc).__name__}: {exc}"
+        if finish == "length":
+            cut_off += 1
+            last_error += " (finish: length)"
 
+    budget_hint = (
+        f"{cut_off} of {trials} tries ran out of max_tokens={STRUCTURED_MAX_TOKENS} "
+        "(finish: length) before the JSON closed. That is the budget, not the grammar: "
+        "check how long this model thinks before it answers, and raise "
+        "STRUCTURED_MAX_TOKENS above it."
+    )
     if ok == trials:
         return ProbeResult(
             check="constrained JSON", status=Status.PASS, detail=f"{ok}/{trials} schema-valid"
@@ -382,14 +410,18 @@ def probe_structured_output(
             check="constrained JSON",
             status=Status.FAIL,
             detail=f"0/{trials} schema-valid — {last_error}",
-            hint="Launch SGLang with a grammar backend (--grammar-backend xgrammar). "
+            hint=budget_hint
+            if cut_off
+            else "Launch SGLang with a grammar backend (--grammar-backend xgrammar). "
             "Without it, every task degrades to the SCHEMA repair path.",
         )
     return ProbeResult(
         check="constrained JSON",
         status=Status.WARN,
         detail=f"only {ok}/{trials} schema-valid — {last_error}",
-        hint="Unreliable structured output. Expect frequent SCHEMA retries; consider a "
+        hint=budget_hint
+        if cut_off
+        else "Unreliable structured output. Expect frequent SCHEMA retries; consider a "
         "grammar backend or tighter schemas.",
     )
 

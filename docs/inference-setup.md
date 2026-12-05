@@ -1,15 +1,35 @@
 # Inference setup
 
-Primary backend is the DGX Spark serving **Qwen3.8-27B under SGLang**, fronted
-by a LiteLLM proxy, and every model call goes through it. There is deliberately
-**no `ANTHROPIC_API_KEY`** anywhere in this project, so nothing can incur metered
-API charges.
+Primary backend is the DGX Spark serving **Qwen4-35B-A3B (NVFP4) under SGLang**,
+as `qwen4-35b-a3b`, fronted by a LiteLLM proxy, and every model call goes
+through it. Every crew alias calls Qwen4. Qwen3.8-27B (`qwen3.8-27b-sglang`),
+the Spark's model until 2026-12-04, is the fallback, kept stopped
+(mqucifer/infra#92). There is deliberately **no `ANTHROPIC_API_KEY`** anywhere
+in this project, so nothing can incur metered API charges.
 
-The serving stack itself is a separate project — see
-[`reference/sglang-serving.md`](reference/sglang-serving.md) for the resolved
-runtime flags and what the crew depends on.
+The serving stack lives in mqucifer/infra: the launch in
+`compose/spark/qwen4/compose.yaml`, and how to start it, check it and swap to
+the 27B in `runbooks/sglang.md`. See
+[`reference/sglang-serving.md`](reference/sglang-serving.md) for the flags the
+crew depends on.
 
-## Verified configuration (2026-09-18)
+## Serving now (2026-12-04)
+
+| | |
+|---|---|
+| Model | Qwen4-35B-A3B, NVFP4 (`RadixArk/Qwen4-35B-A3B-NVFP4`, pinned revision) |
+| Served name | `qwen4-35b-a3b`, container `qwen4-35b-a3b` on the Spark, port 8888 |
+| Launch | infra's `compose/spark/qwen4/compose.yaml`, compose project `spark-qwen4`; the Sponsor starts it |
+| Context | 262,144 tokens |
+| Parsers | `--reasoning-parser qwen4`, `--tool-call-parser qwen4` |
+| Constrained JSON | SGLang's default grammar backend |
+| Reasoning | on by default; `chat_template_kwargs: {"enable_thinking": false}` disables it (`crew-code`) |
+| Fallback | Qwen3.8-27B, `qwen3.8-27b-sglang`, stopped; swapping is in infra's `runbooks/sglang.md` |
+
+## The 27B's verified configuration (2026-09-18)
+
+History: the 27B as it served then. It runs from infra's
+`compose/spark/sglang/compose.yaml` now, when it serves at all.
 
 | | |
 |---|---|
@@ -21,61 +41,53 @@ runtime flags and what the crew depends on.
 | Constrained JSON | working — 5/5 schema-valid |
 | Reasoning | on by default; `chat_template_kwargs: {"enable_thinking": false}` disables it |
 
-### Qwen3.8 is a reasoning model, and it changes how you budget tokens
+### Both models reason first, and it changes how you budget tokens
 
 Reasoning is emitted into a **separate `reasoning_content` field**, which is why
 tool calling and constrained JSON both work — SGLang's reasoning parser is
 correctly configured and thinking never contaminates the payload.
 
-But the token budget is shared. At `max_tokens=16` a trivial prompt returned
-**empty `content`** with `finish_reason="length"`: all sixteen tokens went to
-thinking. The answer never arrived.
+But the token budget is shared. On the 27B, at `max_tokens=16` a trivial prompt
+returned **empty `content`** with `finish_reason="length"`: all sixteen tokens
+went to thinking. The answer never arrived.
 
 This is the failure mode to recognise, because it does not look like what it
 is — it looks like the model returning nothing for no reason. Give every agent
 headroom above its thinking; `crew doctor` now fails rather than passes on empty
 content, so the gate catches it.
 
-Thinking costs 22 tokens to answer "reply with the word ready". It is worth
-paying on judgment-heavy roles (Architect, Reviewer, story splitting) and pure
-waste on mechanical ones (routing, labelling) — hence the `crew-mechanical`
+A cut-off answer is the same fault one step later. Qwen4 thinks for 200 to 470
+tokens before a short JSON answer, so the doctor's constrained-JSON probe, at
+`max_tokens=512`, cut the JSON off mid-string and reported "only 2/5
+schema-valid — Unterminated string", which read as a grammar fault. At 4096 the
+same request was valid 3/3, 435 to 697 tokens in all (crew#1061). The probe now
+asks with 4096 and says `finish: length` when the budget, not the grammar,
+failed a try.
+
+On the 27B, thinking cost 22 tokens to answer "reply with the word ready". It is
+worth paying on judgment-heavy roles (Architect, Reviewer, story splitting) and
+pure waste on mechanical ones (routing, labelling) — hence the `crew-mechanical`
 alias.
 
-## 1. Launch SGLang on the Spark
+## 1. The launch is infra's
 
-Two flags decide whether this whole architecture works. Neither is on by
-default, and both fail *silently* — agents just start behaving erratically.
+The crew doesn't launch the model. The launch is
+`compose/spark/qwen4/compose.yaml` in mqucifer/infra, and its
+`runbooks/sglang.md` says how the Sponsor starts it ("Starting it"), how to
+tell it has loaded, and how to swap to the 27B and back ("Qwen4 and the 27B:
+swapping"). A swap is a change to the LiteLLM aliases' `model:` lines and a
+restart of the proxy, not a restart of SGLang alone, so the crew's records say
+which model did the work. Run `crew doctor` after either.
 
-```bash
-python -m sglang.launch_server \
-  --model-path <path-or-hf-id-for-Qwen3.8-27B> \
-  --served-model-name qwen3.8-27b \
-  --host 0.0.0.0 \
-  --port 30000 \
-  --tool-call-parser <qwen-parser> \
-  --grammar-backend xgrammar \
-  --context-length 32768
-```
+These settings decide whether this whole architecture works. Each fails
+*silently* when wrong — agents just start behaving erratically:
 
-| Flag | Why it matters |
-|---|---|
-| `--tool-call-parser` | Without it the model replies in prose instead of emitting `tool_calls`, and **no agent can use a tool reliably**. The correct value depends on the model's chat template. |
-| `--grammar-backend` | Enables constrained decoding. The entire `output_pydantic` typed-state design rests on this. Without it, every task degrades to the `SCHEMA` repair path. |
-| `--context-length` | Agent prompts carry the constitution plus issue history. Too small and cards fail in ways that look like model stupidity. |
-
-**Verify the parser name against your build** — do not copy a value blindly:
-
-```bash
-python -m sglang.launch_server --help | grep -A3 tool-call-parser
-python -m sglang.launch_server --help | grep -A3 grammar-backend
-```
-
-### Qwen3 is a reasoning model
-
-If this build emits thinking traces, they will contaminate tool-call and JSON
-output unless parsed out. Check whether your SGLang version offers a
-`--reasoning-parser` and set it to the Qwen variant. Symptom if wrong: probes
-fail with "arguments unparseable" or JSON wrapped in prose.
+| Flag | Qwen4 | Why it matters |
+|---|---|---|
+| `--tool-call-parser` | `qwen4` | Without it the model replies in prose instead of emitting `tool_calls`, and **no agent can use a tool reliably**. The correct value depends on the model's chat template (the 27B's is `qwen3_coder`). |
+| `--reasoning-parser` | `qwen4` | Keeps thinking out of tool calls and JSON. Symptom if wrong: probes fail with "arguments unparseable" or JSON wrapped in prose (the 27B's is `qwen3`). |
+| `--grammar-backend` | *(default)* | Enables constrained decoding. The entire `output_pydantic` typed-state design rests on this. Without it, every task degrades to the `SCHEMA` repair path. |
+| `--context-length` | `262144` | Agent prompts carry the constitution plus issue history. Too small and cards fail in ways that look like model stupidity. |
 
 ## 2. Prove it before building on it
 
@@ -92,15 +104,19 @@ proxy passes while the path the crew actually uses fails.
 
 This is the Phase 0 gate. It checks, in order: endpoint reachable, chat
 round-trip, **tool calling**, and **constrained JSON decoding** — the last run
-repeatedly, because one lucky pass proves nothing.
+repeatedly, because one lucky pass proves nothing, with thinking on as the roles
+have it and room for it (`STRUCTURED_MAX_TOKENS`, 4096). A try that ran out of
+tokens says `finish: length`, and the hint then names the budget rather than
+the grammar backend.
 
 Do not proceed past a `FAIL`. A substrate failure here reappears later as
 unexplained agent failures that are far more expensive to diagnose.
 
-## Proxy verification (2026-09-18)
+## Proxy verification on the 27B (2026-09-18)
 
-The full stack is proven end to end: the crew's call layer -> LiteLLM -> SGLang ->
-Qwen3.8-27B, returning a validated Pydantic model. (Proven first through CrewAI, which
+History: measured on Qwen3.8-27B. The full stack was proven end to end: the
+crew's call layer -> LiteLLM -> SGLang -> Qwen3.8-27B, returning a validated
+Pydantic model. (Proven first through CrewAI, which
 the call layer replaced on 2026-10-11, ADR 0025; the probe now uses the call layer.)
 
 ```
@@ -177,8 +193,9 @@ queryable in the Postgres behind it, which now has a volume so it survives a
 restart. Retention is 30 days.
 
 **When a probe fails, which layer is it?** `docker logs crew-litellm` shows
-whether the proxy reached SGLang at all, and the SGLang log on the Spark
-(`~/sglang-start-*.log`) shows whether the model server answered.
+whether the proxy reached SGLang at all, and the model container's log on the
+Spark (`docker logs qwen4-35b-a3b`, or `qwen3.8-27b-sglang` during a fallback;
+the Sponsor's, read-only) shows whether the model server answered.
 
 ## 4. No escalation path
 

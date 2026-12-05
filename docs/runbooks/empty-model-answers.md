@@ -2,6 +2,8 @@
 
 **Tracked:** crew#312, closed 2026-09-29 once the cause was found. **Started:** 2026-09-28. **Fixes:** crew#231 and crew#276, each proven by the empty-answer rate below.
 
+**Which model:** every measurement here was made on **Qwen3.8-27B** (`qwen3.8-27b-sglang`), the Spark's model until 2026-12-04, and is the 27B's. The Spark now serves **Qwen4-35B-A3B** as `qwen4-35b-a3b` (mqucifer/infra#92), with the 27B kept stopped as the fallback. The rates haven't been re-measured on Qwen4. The process below still applies; where it names a container, use the one serving.
+
 ## What we know
 - **The cause is the size of the answer asked for, made likelier by a long prompt.** One structured answer needing about 7k answer tokens after 15–23k thinking sometimes stops mid-thought, at around 16–18k thinking tokens. Serving (DFlash2, DSpark, the prefix cache, SGLang v0.5.20) changed the rate somewhat but fixed nothing. Neither did the effort level, a 16-bit KV cache, or 8-bit weights in place of NVFP4 (2026-09-30). The one lever still untested is sampling temperature. See [What the replays show](#what-the-replays-show).
 - **Where it happens,** as the share of calls answering empty, by prompt size (`crew-code-think`, constrained JSON, 7 days to 2026-09-28): under 50k, 0%; 50–90k, 6%; 90k and up, 26% (62% when served warm from the cache). This is the baseline the fixes are measured against.
@@ -98,20 +100,20 @@ from "LiteLLM_SpendLogs" where prompt_tokens = <N> order by "startTime" limit 1;
 So the model or the server ended the generation. It didn't hit a limit or a stop string. LiteLLM doesn't keep SGLang's `matched_stop`.
 
 ### 3. SGLang on the Spark (SSH to `sparky`, read only)
-Which image and speculative decoding are running (the last value of a repeated flag wins):
+The container is `qwen4-35b-a3b`, or `qwen3.8-27b-sglang` while the 27B serves as the fallback. Which image and speculative decoding are running (the last value of a repeated flag wins):
 ```bash
-docker inspect qwen3.8-27b-sglang --format '{{.Config.Image}}'
-docker inspect qwen3.8-27b-sglang --format '{{join .Args " "}}' | tr ' ' '\n' | grep -A1 speculative
+docker inspect qwen4-35b-a3b --format '{{.Config.Image}}'
+docker inspect qwen4-35b-a3b --format '{{join .Args " "}}' | tr ' ' '\n' | grep -A1 speculative
 ```
 
 Whether a request was served from the prefix cache:
 ```bash
-docker logs --since <UTC time> qwen3.8-27b-sglang 2>&1 | grep 'Prefill batch'
+docker logs --since <UTC time> qwen4-35b-a3b 2>&1 | grep 'Prefill batch'
 ```
 - `#new-token: 27, #cached-token: 115840` means served from cache.
 - `#cached-token: 0` means computed fresh.
 
-Launch settings live in `~/Qwen3.8-27B-SGLang-DGX-Spark/.env` and `start-dflash.sh`.
+Launch settings live in mqucifer/infra: Qwen4's in `compose/spark/qwen4/compose.yaml`, the 27B's in `compose/spark/sglang/compose.yaml`, and how to start, check and swap them in its `runbooks/sglang.md`. During this investigation the 27B ran from `~/Qwen3.8-27B-SGLang-DGX-Spark/.env` and `start-dflash.sh`, which the steps below still name.
 
 ### 4. The dashboard
 Grafana's SGLang dashboard, panel **Prefill Effective Tokens by Cache Mode**:
@@ -206,7 +208,7 @@ gh api repos/sgl-project/sglang/compare/<merge commit>...<image commit or tag> -
 Long prompts served from cache are where the empty answers are. The single cold empty answer suggests a second, smaller cause, possibly sglang #38009.
 
 **How to repeat this analysis:**
-1. Save the prefill lines: `docker logs --since <t> qwen3.8-27b-sglang 2>&1 | grep "Prefill batch"`.
+1. Save the prefill lines: `docker logs --since <t> qwen4-35b-a3b 2>&1 | grep "Prefill batch"` (`qwen3.8-27b-sglang` for the 27B, as this analysis was).
 2. Save the calls: LiteLLM's start time, alias, prompt tokens and `text_tokens` for the same window.
 3. Match each call to the first prefill line within 8 seconds after it, and compare `#cached-token` against `#new-token`.
 
@@ -236,8 +238,8 @@ If the recurrent GDN state sometimes sits at a different position from the atten
 - **No switch to MTP** until the Sponsor has weighed its impact. It's slower than DFlash2: 2.25× slower for code and 1.41× for prose on this box, per the repo's measurements.
 - **Prefer a released SGLang to a nightly** when re-pinning.
 
-## Serving options, if DFlash2 can't be fixed
-From the MiaAI-Lab README's measurements on this box, in tokens per second. Their MTP column is marked stale.
+## Serving options for the 27B, if DFlash2 can't be fixed
+The 27B's, from the MiaAI-Lab README's measurements on this box, in tokens per second. Their MTP column is marked stale. Qwen4 uses NEXTN speculative decoding instead (infra's `compose/spark/qwen4/compose.yaml`).
 
 | Mode | Script | Code | Long essay | Affected by the DFlash2 bugs? |
 |---|---|---|---|---|
@@ -268,7 +270,7 @@ Another model's analysis, checked against what's measured here:
 ## Next steps
 **The working theory (2026-09-30):** the model itself ends its turn mid-thought. On a long context at temperature 1.0 the end-of-turn token sometimes wins the draw, and a longer generation gives it more chances. It fits everything above: size is the only thing that moves the rate, nothing in serving or precision does, and the server records nothing when it happens.
 
-**Next, when the Sponsor is ready:**
+**Next, when the Sponsor is ready** (written for the 27B; on Qwen4, first re-measure the rate by prompt size):
 1. **Temperature.** Five warm replays at a lower temperature, such as 0.6 (Ornith-1.5's recommendation for precise coding, on the same base family). It needs an alias with that temperature, since an alias's settings beat the request's. The Sponsor is researching it first.
 2. **How a run ends.** One replay that keeps special tokens in the output, to see whether the last token is `<|im_end|>` inside the thinking.
 3. **Pin the model revision** in the Spark's start script, `--revision 009632fef96dd349150baa780c984e62e70e91fe`, as the draft model is. Today a fresh download could change it silently.
