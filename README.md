@@ -236,8 +236,9 @@ the constitution.
 
 ## Inference
 
-Primary backend is a local DGX Spark serving Qwen3.8-27B under SGLang, fronted
-by a LiteLLM proxy. Every model call goes through it, and **no `ANTHROPIC_API_KEY`
+Primary backend is a local DGX Spark serving Qwen4-35B-A3B under SGLang, as
+`qwen4-35b-a3b`, with Qwen3.8-27B as the stopped fallback (mqucifer/infra#92),
+fronted by a LiteLLM proxy. Every model call goes through it, and **no `ANTHROPIC_API_KEY`
 is configured, by design**, so nothing can incur metered API charges.
 
 Nothing escalates to a stronger model. A story the Developer can't finish goes

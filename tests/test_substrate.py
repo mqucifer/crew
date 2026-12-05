@@ -178,6 +178,80 @@ def test_missing_required_keys_is_not_counted_as_valid(server, monkeypatch):
     assert sub.probe_structured_output(BASE, MODEL, trials=3).status is Status.FAIL
 
 
+def cut_off_response(content: str | None) -> httpx.Response:
+    """A try whose thinking took the budget: the JSON stops where the tokens did."""
+    return httpx.Response(
+        200,
+        json={"choices": [{"message": {"content": content}, "finish_reason": "length"}]},
+        request=REQUEST,
+    )
+
+
+def test_the_json_probe_leaves_room_for_thinking(server, monkeypatch):
+    """Qwen4 thinks 200-470 tokens before the JSON; at 512 the answer was cut off
+    mid-string and read as a grammar fault (crew#1061). The budget, and the time
+    to spend it, must not be what the probe tests."""
+    sent: list[tuple[dict, float]] = []
+
+    def fake_post(url, *, timeout=None, **kw):
+        sent.append((kw["json"], timeout))
+        return chat_response({"content": json.dumps(VALID_STORY)})
+
+    monkeypatch.setattr(sub.httpx, "post", fake_post)
+    assert sub.probe_structured_output(BASE, MODEL, trials=2).status is Status.PASS
+    for body, timeout in sent:
+        assert body["max_tokens"] == sub.STRUCTURED_MAX_TOKENS >= 4096
+        assert timeout == sub.STRUCTURED_TIMEOUT > sub.TIMEOUT
+        # Thinking stays on, as the roles have it: the grammar is tested after it.
+        assert "chat_template_kwargs" not in body
+
+
+def test_tries_cut_off_by_the_budget_say_so_and_blame_the_budget(server, monkeypatch):
+    """2/5 valid, the rest 'Unterminated string': on 2026-12-05 that passed the gate
+    with a warning that read as a grammar problem. It was the budget."""
+    calls = {"n": 0}
+
+    def handler(_body):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            return chat_response({"content": json.dumps(VALID_STORY)})
+        return cut_off_response('{"title": "Report cycle ti')
+
+    install_post(monkeypatch, handler)
+    r = sub.probe_structured_output(BASE, MODEL, trials=5)
+    assert r.status is Status.WARN
+    assert "2/5" in r.detail
+    assert "finish: length" in r.detail
+    assert "3 of 5" in (r.hint or "")
+    assert "max_tokens" in (r.hint or "")
+    assert "grammar backend" not in (r.hint or "")
+
+
+def test_every_try_cut_off_still_fails_but_names_the_budget(server, monkeypatch):
+    """No valid JSON is a FAIL whatever the cause; the hint is what changes."""
+    install_post(monkeypatch, lambda _b: cut_off_response(None))
+    r = sub.probe_structured_output(BASE, MODEL, trials=3)
+    assert r.status is Status.FAIL
+    assert "finish: length" in r.detail
+    assert "--grammar-backend" not in (r.hint or "")
+    assert "max_tokens" in (r.hint or "")
+
+
+def test_invalid_json_that_finished_on_its_own_keeps_the_grammar_hint(server, monkeypatch):
+    install_post(
+        monkeypatch,
+        lambda _b: httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "not json"}, "finish_reason": "stop"}]},
+            request=REQUEST,
+        ),
+    )
+    r = sub.probe_structured_output(BASE, MODEL, trials=3)
+    assert r.status is Status.FAIL
+    assert "finish: length" not in r.detail
+    assert "--grammar-backend" in (r.hint or "")
+
+
 # --- reasoning models ----------------------------------------------------
 
 

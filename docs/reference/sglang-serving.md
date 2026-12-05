@@ -1,21 +1,61 @@
 # SGLang serving — reference
 
-The Spark's serving stack lives in its own repository:
+The Spark serves **Qwen4-35B-A3B (NVFP4)** as `qwen4-35b-a3b`, the Sponsor's
+choice on 2026-12-04 (mqucifer/infra#92, mqucifer/infra#93). Every crew alias
+calls it through LiteLLM. Qwen3.8-27B (`qwen3.8-27b-sglang`) is the fallback,
+kept stopped.
 
-- **Upstream:** https://github.com/MiaAI-Lab/Qwen3.8-27B-SGLang-DGX-Spark
-- **On the box:** `mquarters@sparky:/home/mquarters/Qwen3.8-27B-SGLang-DGX-Spark`
-- **Pinned at:** `9fb18ed` (2026-09-18)
-- **Launched with:** `./start-dflash.sh` → delegates to `start.sh`
+The launch is mqucifer/infra's, and isn't repeated here:
 
-That repo is not vendored here. What *is* recorded here is the **resolved runtime
-configuration** — the flags the server actually ends up running with after
-`start-dflash.sh` appends `EXTRA_ARGS` and `.env` supplies `DF_EXTRA`. Since
-argparse takes the last occurrence, several flags appear more than once and the
-final value is not obvious from reading any single file.
+- **Qwen4:** `compose/spark/qwen4/compose.yaml`, container `qwen4-35b-a3b`,
+  project `spark-qwen4`, each flag once. infra's `check_launch.py --compose`
+  proves the running container matches it, flag by flag.
+- **The 27B:** `compose/spark/sglang/compose.yaml`, container
+  `qwen3.8-27b-sglang`.
+- **Starting, checking and swapping:** infra's `runbooks/sglang.md`. A swap is
+  a change to the LiteLLM aliases' `model:` lines and a restart of the proxy,
+  so the crew's records say which model did the work; `crew doctor` after.
 
-## Effective configuration (verified 2026-09-18)
+## Qwen4: what the crew reads from its launch (2026-12-04)
 
-Captured from the running process, not from the scripts.
+From infra's compose file at mqucifer/infra#92.
+
+| Flag | Value | Why the crew cares |
+|---|---|---|
+| `--served-model-name` | `qwen4-35b-a3b` | The model string in mqucifer/infra `compose/mac/litellm/config.yaml` |
+| `--port` | `8888` | Not SGLang's default 30000 |
+| `--context-length` | `262144` | Constitution + issue history fit comfortably |
+| `--reasoning-parser` | `qwen4` | **Load-bearing.** Puts thinking in `reasoning_content` so it never contaminates tool calls or JSON |
+| `--tool-call-parser` | `qwen4` | **Load-bearing.** Without it, agents get prose instead of `tool_calls` |
+| `--grammar-backend` | *(not set — default)* | **Load-bearing by default.** Constrained JSON rests on it |
+| `--max-running-requests` | `8` | The crew's real concurrency ceiling — see below |
+| `--speculative-algorithm` | `NEXTN` | 2 steps, 3 draft tokens, with a token map for the draft head |
+| `--model-path` | `RadixArk/Qwen4-35B-A3B-NVFP4` @ `7d83fac3` | NVFP4 weights, pinned revision |
+| `--mem-fraction-static` | `0.65` | The cookbook's for NVFP4 on a DGX Spark; the 27B's is 0.64 |
+| `--mamba-radix-cache-strategy` | `extra_buffer` | As the 27B's |
+| `--max-mamba-cache-size` | `120` | As the 27B's |
+| `--sampling-defaults` | `model` | The model's own sampling defaults; each alias sets its own on top |
+
+**Qwen4 thinks before a JSON answer, 200 to 470 tokens** on the doctor's short
+story (crew#1061). At `max_tokens=512` that cut the JSON off mid-string; the
+doctor's constrained-JSON probe now asks with 4096 and says `finish: length`
+when a try ran out of tokens.
+
+## The 27B's effective configuration (verified 2026-09-18)
+
+History: the 27B as it ran then, from its upstream serving repository,
+[MiaAI-Lab/Qwen3.8-27B-SGLang-DGX-Spark](https://github.com/MiaAI-Lab/Qwen3.8-27B-SGLang-DGX-Spark)
+(pinned at `9fb18ed`, cloned on the Spark at
+`/home/mquarters/Qwen3.8-27B-SGLang-DGX-Spark`), launched with
+`./start-dflash.sh`, which delegates to `start.sh`. Since 2026-10-26 it runs
+from infra's compose instead, on SGLang v0.5.22, at `--mem-fraction-static`
+0.64 since 2026-10-29; infra records that launch.
+
+The table is the **resolved runtime configuration** — the flags the server
+actually ended up running with after `start-dflash.sh` appended `EXTRA_ARGS` and
+`.env` supplied `DF_EXTRA`. Since argparse takes the last occurrence, several
+flags appeared more than once and the final value was not obvious from reading
+any single file. Captured from the running process, not from the scripts.
 
 | Flag | Effective value | Why the crew cares |
 |---|---|---|
@@ -34,7 +74,7 @@ Captured from the running process, not from the scripts.
 | `--kv-cache-dtype` | `fp8_e4m3` | |
 | `--max-mamba-cache-size` | `40` | From `DF_EXTRA` |
 
-`.env` on the box supplies:
+`.env` on the box supplied:
 
 ```
 CONTEXT_LENGTH=262144
@@ -46,19 +86,21 @@ DF_EXTRA="--mem-fraction-static 0.80 --max-mamba-cache-size 40"
 
 `start-dflash.sh` warns that `0.95` hard-rebooted the GB10 once during draft
 graph capture, and that the cookbook pins `0.80` because `0.85` trips DGX OS
-earlyoom. The running value is `0.80`. **If serving is re-tuned, this is the
-flag most likely to take the box down** — the crew has no way to detect or
-recover from a host reboot mid-tick.
+earlyoom. The value then was `0.80` (0.64 since 2026-10-29; Qwen4's is 0.65).
+**If serving is re-tuned, this is the flag most likely to take the box down** —
+the crew has no way to detect or recover from a host reboot mid-tick.
 
 ## What the crew depends on
 
 If serving is iterated to better suit the crew's calls, three things must not regress.
-`crew doctor` checks all three, so run it after any change:
+`crew doctor` checks all three, so run it after any change, and after a swap:
 
-1. **`--tool-call-parser qwen3_coder`** — agents cannot use tools without it.
+1. **The model's tool-call parser** — `qwen4` for Qwen4, `qwen3_coder` for the
+   27B. Agents cannot use tools without it.
 2. **Constrained JSON decoding** — the entire `output_pydantic` typed-state
-   design rests on it. It currently works on the default grammar backend.
-3. **`--reasoning-parser qwen3`** — keeps thinking out of the payload.
+   design rests on it. It works on the default grammar backend for both.
+3. **The model's reasoning parser** — `qwen4` for Qwen4, `qwen3` for the 27B.
+   It keeps thinking out of the payload.
 
 ## Concurrency: the one real mismatch
 
@@ -86,7 +128,10 @@ crash boundary.
 
 ## Reasoning: off for implementation, on for refinement
 
-This model reasons **circularly on long structured generations**. The reasoning
+Measured on the 27B, and not yet re-measured on Qwen4. `crew-code` keeps
+thinking off on Qwen4, whose switch is the same.
+
+The 27B reasons **circularly on long structured generations**. The reasoning
 compounds rather than converging, exhausts the token budget, and the answer
 never arrives.
 
@@ -109,7 +154,7 @@ the setting forward as though it were a general truth.
 
 ### Zombie requests
 
-A killed client does **not** stop generation. Observed: the crew process gone,
+A killed client does **not** stop generation. Observed on the 27B: the crew process gone,
 and SGLang still generating at 24 tok/s with 13k tokens consumed, five minutes
 later. LiteLLM holds the upstream connection, so the server never learns the
 client left.
@@ -121,12 +166,15 @@ recognisable and specific failure shape.
 
 ## Reasoning cost
 
-Qwen3.8 thinks before answering — 22 reasoning tokens to answer "reply with the
-word ready". Thinking is worth paying for on judgment-heavy roles and is pure
-waste on mechanical ones. `chat_template_kwargs: {"enable_thinking": false}` is
-honoured (verified: 0 reasoning tokens), which is what the `crew-mechanical`
-LiteLLM alias exists to exploit.
+Both models think before answering. The 27B spent 22 reasoning tokens to answer
+"reply with the word ready"; Qwen4 spends 200 to 470 before a short JSON story.
+Thinking is worth paying for on judgment-heavy roles and is pure waste on
+mechanical ones. `chat_template_kwargs: {"enable_thinking": false}` is
+honoured (verified on the 27B: 0 reasoning tokens), which is what the
+`crew-mechanical` LiteLLM alias existed to exploit and `crew-code` uses.
 
 The failure mode to recognise: too small a `max_tokens` returns **empty
 `content`** with `finish_reason="length"`, because the budget went to thinking.
-It looks like the model returning nothing for no reason.
+It looks like the model returning nothing for no reason. A little more budget
+gives the same fault one step later: an answer cut off mid-string, which looks
+like broken constrained decoding. Either way the `finish_reason` is `length`.
