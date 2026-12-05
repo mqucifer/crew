@@ -14,7 +14,7 @@ Seven roles, each an agent with its own prompt, model alias and capability allow
 | --- | --- |
 | **Board** | GitHub Projects v2, organization-owned — a fine-grained token cannot reach a user-owned Projects board |
 | **Issues and PRs** | Two GitHub Apps: one delivers, one reviews. GitHub refuses an approval from the identity that opened the pull request |
-| **Model** | Qwen3.8-27B under SGLang on a DGX Spark, fronted by LiteLLM, 262,144-token window |
+| **Model** | Qwen4-35B-A3B (`qwen4-35b-a3b`) under SGLang on a DGX Spark, fronted by LiteLLM, 262,144-token window; Qwen3.8-27B is the stopped fallback ([inference-setup.md](inference-setup.md)) |
 | **Sandbox** | Generated code runs in a container with no network and no capabilities. `required` by default: no engine means the run fails rather than falling back to the host |
 
 Three repositories are in play. `crew` is the orchestrator itself and is deliberately **not** in `delivery.repos` — an orchestrator editing itself mid-run breaks the thing making the change. `sprint-metrics` is the pilot the crew actually builds. `infra` is where things run, worked the same way as any delivery repo, with the DevOps Engineer as its domain owner (crew#349, §20).
